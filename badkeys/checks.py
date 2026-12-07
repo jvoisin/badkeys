@@ -333,7 +333,7 @@ def detectandcheck(inkey, checks=defaultchecks.keys(), keyrecover=False):
     if isinstance(inkey, bytes):
         if inkey.startswith((b"-----BEGIN PGP PUBLIC KEY BLOCK-----",
                              b"-----BEGIN PGP PRIVATE KEY BLOCK-----", b"KBXf")) \
-           or (inkey and inkey[0] & 0x80):
+           or inkey[8:12] == b"KBXf" or (inkey and inkey[0] & 0x80):
             from .openpgp import checkopenpgp
 
             return checkopenpgp(inkey, checks=checks, keyrecover=keyrecover)

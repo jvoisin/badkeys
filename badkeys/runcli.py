@@ -45,6 +45,10 @@ def _printresults(key, where, args):
 
 
 def _printresults_single(key, where, args):
+    if key["type"] in {"unsupported", "unparseable", "notfound"}:
+        _setret(2)
+    if key["results"]:
+        _setret(4)
     if args.json:
         jout = key
         jout["where"] = where
@@ -59,6 +63,8 @@ def _printresults_single(key, where, args):
            key["type"] in {"unsupported", "unparseable", "notfound"}:
             print(json.dumps(jout))
         return
+    if "fingerprint" in key:
+        where += f" {key['kind']}:{key['fingerprint']}"
     kn = key["type"]
     if "bits" in key:
         kn += f"[{key['bits']}]"
@@ -83,7 +89,6 @@ def _printresults_single(key, where, args):
         if "subtest" in result:
             sub = f"/{result['subtest']}"
         print(f"{check}{sub} vulnerability, {kn}, {_esc(where)}")
-        _setret(4)
         if args.url and "lookup" in result:
             url, _ = urllookup(result["blid"], result["lookup"])
             if url:
@@ -258,11 +263,14 @@ def runcli():
     if args.dnssec:
         dnskeyre = re.compile(r"[0-9]{1,3}\s+[0-9]{1,3}\s+[0-9]{1,3}\s+[A-Za-z0-9/+= ]+")
 
+    textinput = args.moduli or args.ssh_lines or args.crt_lines or args.dkim or args.dnssec
     for fn in args.infiles:
         if fn == "-":
-            f = sys.stdin
-        else:
+            f = sys.stdin if textinput else sys.stdin.buffer
+        elif textinput:
             f = open(fn, errors="replace")
+        else:
+            f = open(fn, "rb")
 
         if args.moduli or args.ssh_lines or args.crt_lines or args.dkim:
             lcount = 0
@@ -349,8 +357,12 @@ def runcli():
                 _printresults(r, fn, args)
                 count += 1
         else:
-            fcontent = f.read(MAXINPUTSIZE)
-            r = detectandcheck(fcontent, checks=userchecks, keyrecover=args.keyrecover)
+            fcontent = f.read(MAXINPUTSIZE + 1)
+            if len(fcontent) > MAXINPUTSIZE:
+                r = {"type": "unparseable", "results": {},
+                     "reason": f"Input exceeds {MAXINPUTSIZE} bytes"}
+            else:
+                r = detectandcheck(fcontent, checks=userchecks, keyrecover=args.keyrecover)
             _printresults(r, fn, args)
 
         if args.moduli or args.ssh_lines or args.crt_lines or args.dkim:

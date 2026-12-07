@@ -1,4 +1,4 @@
-"""Parse GnuPG-exported OpenPGP public keys.
+"""Parse OpenPGP public exports, legacy keyrings, and GnuPG keyboxes.
 
 Packet framing, MPIs, and armor follow RFC 9580
 https://www.rfc-editor.org/rfc/rfc9580.html
@@ -10,26 +10,24 @@ https://www.gnupg.org/documentation/manuals/gnupg/GPG-Input-and-Output.html
 
 import base64
 import binascii
+import hashlib
 from io import BytesIO
 
 from .checks import checkall, checkdsa, checkrsa, defaultchecks
+from .keybox import KEYBOX_MAGIC, keyblocks
 
 _ARMOR_BEGIN = b"-----BEGIN PGP PUBLIC KEY BLOCK-----"
 _ARMOR_END = "-----END PGP PUBLIC KEY BLOCK-----"
 _PRIVATE_ARMOR_BEGIN = b"-----BEGIN PGP PRIVATE KEY BLOCK-----"
 _PRIVATE_ARMOR_END = b"-----END PGP PRIVATE KEY BLOCK-----"
-_KEYBOX_HEADER = b"KBXf"
 
 # Public-key packet algorithm IDs from RFC 4880
-_ALGO_ELGAMAL_ENCRYPT_ONLY = 16
+_RSA_ALGORITHMS = {1, 2, 3}
+_ELGAMAL_ALGORITHMS = {16, 20}
 _ALGO_DSA = 17
 _ALGO_ECDH = 18
 _ALGO_ECDSA = 19
-_ALGO_ELGAMAL_ENCRYPT_OR_SIGN = 20
-_ALGO_EDDSA = 22
-_ALGO_RSA_ENCRYPT_OR_SIGN = 1
-_ALGO_RSA_ENCRYPT_ONLY = 2
-_ALGO_RSA_SIGN_ONLY = 3
+_EC_ALGORITHMS = {_ALGO_ECDH, _ALGO_ECDSA, 22}
 
 # Key packet tags from RFC 9580
 _TAG_SECRET_KEY = 5
@@ -107,76 +105,87 @@ def _mpi(stream):
     return value, raw
 
 
-def _ec_result(curve, x, checks, y=None):
-    result = {"type": "ec", "curve": curve, "x": x}
-    if y is not None:
-        result["y"] = y
-    result["results"] = checkall(x, checks=checks)
-    return result
+def _mpis(stream, count):
+    return tuple(_mpi(stream)[0] for _ in range(count))
 
 
 def _check_curve(stream, algorithm, checks):
     oid = _read(stream, _uint(stream, 1), "OpenPGP curve OID")
+    _point, point = _mpi(stream)
     if algorithm == _ALGO_ECDH:
         _read(stream, _uint(stream, 1), "OpenPGP ECDH parameters")
-    _point, point = _mpi(stream)
     if stream.read(1):
         raise ValueError("Unexpected data in OpenPGP elliptic-curve key")
 
     curve_info = _CURVES.get(oid)
-    if algorithm == _ALGO_ECDSA and curve_info is None:
-        return {"type": "unsupported", "results": {}}
     if algorithm in {_ALGO_ECDSA, _ALGO_ECDH} and curve_info is not None:
         curve, size = curve_info
         if len(point) != 1 + size * 2 or point[0] != 4:
             raise ValueError("Invalid OpenPGP elliptic-curve point")
         x = int.from_bytes(point[1:1 + size], "big")
         y = int.from_bytes(point[1 + size:], "big")
-        return _ec_result(curve, x, checks, y)
-
-    if oid == _ED25519_OID:
-        curve = "ed25519"
-    elif oid == _CURVE25519_OID:
-        curve = "curve25519"
+        result = {"type": "ec", "curve": curve, "x": x, "y": y}
     else:
-        return {"type": "unsupported", "results": {}}
-    if len(point) != 33 or point[0] != 0x40:
-        raise ValueError("Invalid OpenPGP 25519 public key")
-    return _ec_result(curve, int.from_bytes(point[1:], "big"), checks)
+        if algorithm == _ALGO_ECDSA:
+            return {"type": "unsupported", "results": {}}
+        if oid == _ED25519_OID:
+            curve = "ed25519"
+        elif oid == _CURVE25519_OID:
+            curve = "curve25519"
+        else:
+            return {"type": "unsupported", "results": {}}
+        if len(point) != 33 or point[0] != 0x40:
+            raise ValueError("Invalid OpenPGP 25519 public key")
+        x = int.from_bytes(point[1:], "big")
+        result = {"type": "ec", "curve": curve, "x": x}
+    result["results"] = checkall(x, checks=checks)
+    return result
 
 
-def _parse_key(body, checks, keyrecover):
-    stream = BytesIO(body)
-    version = _uint(stream, 1)
-    if version not in {3, 4}:
-        return {"type": "unsupported", "results": {}}
-    _read(stream, 6 if version == 3 else 4)
-    algorithm = _uint(stream, 1)
+def _check_public_key(body, checks, keyrecover):
+    result = {}
+    try:
+        stream = BytesIO(body)
+        version = _uint(stream, 1)
+        if version == 4:
+            framed = b"\x99" + len(body).to_bytes(2, "big") + body
+            result["fingerprint"] = hashlib.sha1(framed, usedforsecurity=False).hexdigest().upper()
+        if version not in {3, 4}:
+            return {"type": "unsupported", "results": {},
+                    "reason": f"Unsupported OpenPGP key version: {version}"}
+        _read(stream, 6 if version == 3 else 4)
+        algorithm = _uint(stream, 1)
+        if version == 3 and algorithm not in _RSA_ALGORITHMS:
+            return {"type": "unsupported", "results": {},
+                    "reason": "Only RSA is supported for OpenPGP v3 keys"}
 
-    if algorithm in {_ALGO_RSA_ENCRYPT_OR_SIGN, _ALGO_RSA_ENCRYPT_ONLY, _ALGO_RSA_SIGN_ONLY}:
-        n, _ = _mpi(stream)
-        e, _ = _mpi(stream)
-        result = {"type": "rsa", "n": n, "e": e, "bits": n.bit_length()}
-        result["results"] = checkrsa(n, e=e, checks=checks, keyrecover=keyrecover)
-    elif algorithm == _ALGO_DSA:
-        p, _ = _mpi(stream)
-        q, _ = _mpi(stream)
-        g, _ = _mpi(stream)
-        y, _ = _mpi(stream)
-        result = {"type": "dsa", "y": y, "p": p, "q": q, "g": g, "bits": p.bit_length()}
-        result["results"] = checkdsa(y, p=p, checks=checks)
-    elif algorithm in {_ALGO_ELGAMAL_ENCRYPT_ONLY, _ALGO_ELGAMAL_ENCRYPT_OR_SIGN}:
-        _p, _ = _mpi(stream)
-        _g, _ = _mpi(stream)
-        y, _ = _mpi(stream)
-        result = {"type": "dh", "y": y, "results": checkall(y, checks=checks)}
-    elif algorithm in {_ALGO_ECDH, _ALGO_ECDSA, _ALGO_EDDSA}:
-        return _check_curve(stream, algorithm, checks)
-    else:
-        return {"type": "unsupported", "results": {}}
-
-    if stream.read(1):
-        raise ValueError("Unexpected data in OpenPGP key")
+        if algorithm in _RSA_ALGORITHMS:
+            n, nbytes = _mpi(stream)
+            e, ebytes = _mpi(stream)
+            if version == 3:
+                fingerprint = hashlib.md5(nbytes + ebytes, usedforsecurity=False)
+                result["fingerprint"] = fingerprint.hexdigest().upper()
+            parsed = {"type": "rsa", "n": n, "e": e, "bits": n.bit_length(),
+                      "results": checkrsa(n, e=e, checks=checks, keyrecover=keyrecover)}
+        elif algorithm == _ALGO_DSA:
+            p, q, g, y = _mpis(stream, 4)
+            parsed = {"type": "dsa", "y": y, "p": p, "q": q, "g": g, "bits": p.bit_length(),
+                      "results": checkdsa(y, p=p, checks=checks)}
+        elif algorithm in _ELGAMAL_ALGORITHMS:
+            _p, _g, y = _mpis(stream, 3)
+            parsed = {"type": "dh", "y": y, "results": checkall(y, checks=checks)}
+        elif algorithm in _EC_ALGORITHMS:
+            result.update(_check_curve(stream, algorithm, checks))
+            return result
+        else:
+            result.update({"type": "unsupported", "results": {}})
+            return result
+        if stream.read(1):
+            result.update(_unparseable(ValueError("Unexpected data in OpenPGP key")))
+        else:
+            result.update(parsed)
+    except (ValueError, OverflowError) as ex:
+        result.update(_unparseable(ex))
     return result
 
 
@@ -212,27 +221,65 @@ def _decode_armor(data):
     return decoded
 
 
+def _unparseable(error):
+    return {"type": "unparseable", "results": {}, "reason": str(error), "errmsg": str(error)}
+
+
+def _public_keys(data, checks, keyrecover):
+    primary = None
+    found = False
+    for tag, body in _packets(data):
+        if tag not in {_TAG_PUBLIC_KEY, _TAG_PUBLIC_SUBKEY, _TAG_SECRET_KEY, _TAG_SECRET_SUBKEY}:
+            continue
+        found = True
+        if tag in {_TAG_SECRET_KEY, _TAG_SECRET_SUBKEY}:
+            if tag == _TAG_SECRET_KEY:
+                primary = None
+            yield {"type": "unsupported", "results": {},
+                   "reason": "OpenPGP secret keys are not supported"}
+            continue
+        result = _check_public_key(body, checks, keyrecover)
+        result["kind"] = "pub" if tag == _TAG_PUBLIC_KEY else "sub"
+        if tag == _TAG_PUBLIC_KEY:
+            primary = result.get("fingerprint")
+        if primary:
+            result["primary_fingerprint"] = primary
+        yield result
+    if not found:
+        yield {"type": "notfound", "results": {}}
+
+
+def _keybox_keys(data, checks, keyrecover):
+    for keyblock in keyblocks(data):
+        if isinstance(keyblock, dict):
+            yield keyblock
+            continue
+        try:
+            yield from _public_keys(keyblock, checks, keyrecover)
+        except (ValueError, OverflowError) as ex:
+            yield _unparseable(ex)
+
+
 def checkopenpgp(data, checks=None, keyrecover=False):
     if isinstance(data, str):
         data = data.encode("ascii", errors="replace")
-    if data.startswith(_KEYBOX_HEADER):
+    if data.startswith(KEYBOX_MAGIC):
         return {"type": "unsupported", "results": {}}
     if data.startswith(_PRIVATE_ARMOR_BEGIN):
         result = "unsupported" if data.rstrip().endswith(_PRIVATE_ARMOR_END) else "unparseable"
         return {"type": result, "results": {}}
 
+    keys = []
     try:
         if data.startswith(_ARMOR_BEGIN):
             data = _decode_armor(data)
         checks = defaultchecks.keys() if checks is None else checks
-        keys = []
-        for tag, body in _packets(data):
-            if tag in {_TAG_SECRET_KEY, _TAG_SECRET_SUBKEY}:
-                keys.append({"type": "unsupported", "results": {}})
-            elif tag in {_TAG_PUBLIC_KEY, _TAG_PUBLIC_SUBKEY}:
-                keys.append(_parse_key(body, checks, keyrecover))
-        if not keys:
-            return {"type": "notfound", "results": {}}
-        return keys[0] if len(keys) == 1 else {"type": "hybrid", "results": keys}
+        if data[8:12] == KEYBOX_MAGIC:
+            keys.extend(_keybox_keys(data, checks, keyrecover))
+        else:
+            keys.extend(_public_keys(data, checks, keyrecover))
     except (ValueError, OverflowError) as ex:
-        return {"type": "unparseable", "results": {}, "errmsg": str(ex)}
+        keys.append(_unparseable(ex))
+    if not keys:
+        return {"type": "notfound", "results": {}}
+    return keys[0] if len(keys) == 1 else {"type": "hybrid", "results": keys}
